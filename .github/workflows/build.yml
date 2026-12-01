@@ -21,6 +21,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison flex libssl-dev libelf-dev build-essential zip unzip git wget curl python3
+          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu || true
           sudo apt-get install -y libtinfo5 || sudo apt-get install -y libncurses5 || true
 
       - name: Fetch clang-r383902 build 6443078 (same toolchain as ROM)
@@ -33,20 +34,24 @@ jobs:
         run: |
           cd kernel
           DC=arch/arm64/configs/camellian_gl_defconfig
-          echo "===== 原始版本设置 ====="
-          grep -n 'LOCALVERSION' $DC
+
+          # 该仓库文件使用 CRLF 换行，必须先规范化，否则 sed 的 $ 锚点无法匹配
+          echo "===== CRLF 检查 ====="
+          file arch/arm64/Makefile $DC
+          sed -i 's/\r$//' arch/arm64/Makefile $DC
+          echo "规范化完成"
 
           # 1) 锁定内核版本字符串，必须与设备上 11 个 .ko 的 vermagic 完全一致
           sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-perf-10073-gaa8ed47d4ad9"/' $DC
           sed -i 's/^CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' $DC
 
           # 2) 移除 LLVM/lld 不接受的 binutils 专用参数
-          sed -i '/^AS[[:space:]]*+= -EL$/d' arch/arm64/Makefile
-          sed -i '/^LD[[:space:]]*+= -EL$/d' arch/arm64/Makefile
-          sed -i '/^LDFLAGS[[:space:]]*+= -maarch64linux$/d' arch/arm64/Makefile
-          sed -i '/^AS[[:space:]]*+= -EB$/d' arch/arm64/Makefile
-          sed -i '/^LD[[:space:]]*+= -EB$/d' arch/arm64/Makefile
-          sed -i '/^LDFLAGS[[:space:]]*+= -maarch64linuxb$/d' arch/arm64/Makefile
+          sed -i '/^AS[[:space:]]*+=[[:space:]]*-EL/d' arch/arm64/Makefile
+          sed -i '/^LD[[:space:]]*+=[[:space:]]*-EL/d' arch/arm64/Makefile
+          sed -i '/^LDFLAGS[[:space:]]*+=[[:space:]]*-maarch64linux$/d' arch/arm64/Makefile
+          sed -i '/^AS[[:space:]]*+=[[:space:]]*-EB/d' arch/arm64/Makefile
+          sed -i '/^LD[[:space:]]*+=[[:space:]]*-EB/d' arch/arm64/Makefile
+          sed -i '/^LDFLAGS[[:space:]]*+=[[:space:]]*-maarch64linuxb$/d' arch/arm64/Makefile
 
           # 3) 追加 Droidspaces 必需配置
           cat >> $DC <<'CFGEOF'
@@ -68,10 +73,16 @@ jobs:
           CONFIG_TMPFS_POSIX_ACL=y
           CFGEOF
 
-          echo "===== 修改后版本设置 ====="
+          echo "===== 版本设置 ====="
           grep -n 'LOCALVERSION' $DC
-          echo "===== 清理校验 ====="
-          grep -n -- '-EL\|-EB\|maarch64linux' arch/arm64/Makefile || echo "OK: Makefile 已清理"
+
+          echo "===== Makefile 残留检查（必须为空）====="
+          if grep -n -- '-EL$\|-EB$\|maarch64linux' arch/arm64/Makefile; then
+            echo "!!! 仍有残留，构建会失败 !!!"
+            exit 1
+          else
+            echo "OK: Makefile 已清理干净"
+          fi
 
       - name: Configure kernel
         run: |
@@ -83,7 +94,7 @@ jobs:
             LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             camellian_gl_defconfig
           echo "===== 关键配置确认 ====="
-          grep -E '^CONFIG_(LOCALVERSION|SYSVIPC|IPC_NS|USER_NS|DEVTMPFS|POSIX_MQUEUE|CGROUP_PIDS|CFS_BANDWIDTH|CGROUP_DEVICE|MACVLAN|NF_TABLES)=' out/.config
+          grep -E '^CONFIG_(LOCALVERSION|SYSVIPC|IPC_NS|USER_NS|DEVTMPFS|POSIX_MQUEUE|CGROUP_PIDS|CFS_BANDWIDTH|CGROUP_DEVICE|MACVLAN|NF_TABLES|LTO_CLANG|CFI_CLANG)=' out/.config
 
       - name: Build kernel
         run: |
@@ -110,7 +121,7 @@ jobs:
           path: kernel/out/arch/arm64/boot/Image.gz
           if-no-files-found: error
 
-      - name: Upload symbol info for module compat check
+      - name: Upload symbol table
         if: always()
         uses: actions/upload-artifact@v4
         with:
