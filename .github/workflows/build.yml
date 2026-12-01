@@ -1,0 +1,119 @@
+name: Build Camellia Kernel with Droidspaces
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout kernel source (exact commit from device)
+        uses: actions/checkout@v4
+        with:
+          repository: cristidclxvi/android_kernel_xiaomi_camellia
+          ref: aa8ed47d4ad9562e403b02836e37993c4b4ac154
+          fetch-depth: 1
+          path: kernel
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev build-essential zip unzip git wget curl python3
+          sudo apt-get install -y libtinfo5 || sudo apt-get install -y libncurses5 || true
+
+      - name: Fetch clang-r383902 build 6443078 (same toolchain as ROM)
+        run: |
+          git clone --depth 1 https://github.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-6443078.git clang-prebuilt
+          echo "===== clang version ====="
+          ./clang-prebuilt/bin/clang --version
+
+      - name: Patch defconfig
+        run: |
+          cd kernel
+          DC=arch/arm64/configs/camellian_gl_defconfig
+          echo "===== 原始版本设置 ====="
+          grep -n 'LOCALVERSION' $DC
+
+          # 1) 锁定内核版本字符串，必须与设备上 11 个 .ko 的 vermagic 完全一致
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-perf-10073-gaa8ed47d4ad9"/' $DC
+          sed -i 's/^CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' $DC
+
+          # 2) 移除 LLVM/lld 不接受的 binutils 专用参数
+          sed -i '/^AS[[:space:]]*+= -EL$/d' arch/arm64/Makefile
+          sed -i '/^LD[[:space:]]*+= -EL$/d' arch/arm64/Makefile
+          sed -i '/^LDFLAGS[[:space:]]*+= -maarch64linux$/d' arch/arm64/Makefile
+          sed -i '/^AS[[:space:]]*+= -EB$/d' arch/arm64/Makefile
+          sed -i '/^LD[[:space:]]*+= -EB$/d' arch/arm64/Makefile
+          sed -i '/^LDFLAGS[[:space:]]*+= -maarch64linuxb$/d' arch/arm64/Makefile
+
+          # 3) 追加 Droidspaces 必需配置
+          cat >> $DC <<'CFGEOF'
+          # ==== Droidspaces / LXC container support ====
+          CONFIG_SYSVIPC=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_IPC_NS=y
+          CONFIG_USER_NS=y
+          CONFIG_DEVTMPFS=y
+          CONFIG_CGROUP_PIDS=y
+          CONFIG_CFS_BANDWIDTH=y
+          CONFIG_CGROUP_DEVICE=y
+          CONFIG_NET_CLS_CGROUP=y
+          CONFIG_MACVLAN=y
+          CONFIG_NF_TABLES=y
+          CONFIG_NF_NAT_IPV6=y
+          CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_TMPFS_POSIX_ACL=y
+          CFGEOF
+
+          echo "===== 修改后版本设置 ====="
+          grep -n 'LOCALVERSION' $DC
+          echo "===== 清理校验 ====="
+          grep -n -- '-EL\|-EB\|maarch64linux' arch/arm64/Makefile || echo "OK: Makefile 已清理"
+
+      - name: Configure kernel
+        run: |
+          cd kernel
+          export PATH=$PWD/../clang-prebuilt/bin:$PATH
+          make O=out ARCH=arm64 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            camellian_gl_defconfig
+          echo "===== 关键配置确认 ====="
+          grep -E '^CONFIG_(LOCALVERSION|SYSVIPC|IPC_NS|USER_NS|DEVTMPFS|POSIX_MQUEUE|CGROUP_PIDS|CFS_BANDWIDTH|CGROUP_DEVICE|MACVLAN|NF_TABLES)=' out/.config
+
+      - name: Build kernel
+        run: |
+          cd kernel
+          export PATH=$PWD/../clang-prebuilt/bin:$PATH
+          make -j$(nproc) O=out ARCH=arm64 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            Image.gz
+
+      - name: Verify result
+        run: |
+          cd kernel
+          ls -l out/arch/arm64/boot/Image.gz
+          echo "===== 内核版本字符串 ====="
+          zcat out/arch/arm64/boot/Image.gz | strings | grep -m1 'Linux version'
+
+      - name: Upload kernel image
+        uses: actions/upload-artifact@v4
+        with:
+          name: camellia-Image
+          path: kernel/out/arch/arm64/boot/Image.gz
+          if-no-files-found: error
+
+      - name: Upload symbol info for module compat check
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: camellia-symvers
+          path: kernel/out/Module.symvers
+          if-no-files-found: warn
