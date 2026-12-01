@@ -84,6 +84,18 @@ jobs:
             echo "OK: Makefile 已清理干净"
           fi
 
+      - name: Commit patches (avoid '+' suffix in version string)
+        run: |
+          cd kernel
+          git config user.email "ci@local"
+          git config user.name "ci"
+          git add -A
+          git commit -m "droidspaces: enable LXC container support" || echo "nothing to commit"
+          echo "===== 工作区状态（应为空）====="
+          git status --porcelain || true
+          echo "===== 版本号预检 ====="
+          scripts/setlocalversion
+
       - name: Configure kernel
         run: |
           cd kernel
