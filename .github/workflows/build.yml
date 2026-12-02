@@ -152,34 +152,26 @@ jobs:
           export MTK_PLATFORM=mt6833 MTK_PLATFORM_WMT=mt6833 CONFIG_MTK_PLATFORM=mt6833
           export CONFIG_ARM64=y
           export TOP=$PWD/xiaomi
-          export KBUILD_OPTIONS="O=$KERNEL_OUT ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip"
 
-          # 有 all: 用 make all；否则用 make -C kernel M=... modules
-          build () {
-            NAME=$1; DIR=$2; MODE=$3
-            echo "########## $NAME ($MODE) ##########"
-            if [ "$MODE" = "all" ]; then
-              ( cd $DIR && make KERNEL_SRC=$KERNEL_SRC M=$DIR all )
-            else
-              make -C $KERNEL_SRC O=$KERNEL_OUT ARCH=arm64 \
-                CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-                LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-                M=$DIR modules TOP=$TOP
-            fi
-            echo "$NAME rc=$?"
-          }
+          KMAKE="make -C $KERNEL_SRC O=$KERNEL_OUT ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip"
 
-          build common       $CONN/common            all
-          build connfem      $CONN/connfem           all
-          build wlan_adaptor $CONN/wlan/adaptor      modules
-          build wlan_gen4m   $CONN/wlan/core/gen4m   modules
-          build bt_wmt       $CONN/bt/mt66xx/wmt     modules
-          build gps          $CONN/gps               modules
-          build fmradio      $CONN/fmradio/Build/mt6631_6635 all
+          echo "########## wlan_adaptor ##########"
+          $KMAKE M=$CONN/wlan/adaptor modules TOP=$TOP \
+            KCFLAGS="-I$CONN/wlan/adaptor/include -I$CONN/common/common_main/include -I$CONN/common/common_main/linux/include -I$CONN/common/debug_utility -I$CONN/wlan/adaptor"
+          echo "wlan_adaptor rc=$?"
+
+          echo "########## wlan_gen4m ##########"
+          $KMAKE M=$CONN/wlan/core/gen4m modules TOP=$TOP \
+            KCFLAGS="-I$CONN/wlan/core/gen4m/os/linux/include -I$CONN/wlan/core/gen4m/os -I$CONN/wlan/core/gen4m/os/linux -I$CONN/wlan/core/gen4m/include -I$CONN/wlan/core/gen4m/include/nic -I$CONN/wlan/core/gen4m/include/mgmt -I$CONN/wlan/core/gen4m/include/chips -I$CONN/wlan/adaptor/include -I$CONN/connfem/include -I$CONN/common/common_main/include -I$CONN/common/common_main/linux/include -I$KERNEL_SRC/drivers/misc/mediatek/include -I$KERNEL_SRC/drivers/misc/mediatek/include/mt-plat -I$KERNEL_SRC/drivers/misc/mediatek/base/power/include -I$KERNEL_SRC/drivers/misc/mediatek/performance/include -I$KERNEL_SRC/net -I$KERNEL_SRC/drivers/devfreq"
+          echo "wlan_gen4m rc=$?"
+
+          echo "########## bt_wmt ##########"
+          $KMAKE M=$CONN/bt/mt66xx/wmt modules TOP=$TOP \
+            KCFLAGS="-I$CONN/bt/mt66xx/include/btif -I$CONN/bt/mt66xx/wmt -I$CONN/common/common_main/include -I$CONN/common/common_main/linux/include -I$CONN/common/debug_utility -I$KERNEL_SRC/drivers/misc/mediatek/include -I$KERNEL_SRC/drivers/misc/mediatek/include/mt-plat"
+          echo "bt_wmt rc=$?"
 
           echo "########## 全部 .ko ##########"
           find $CONN -name '*.ko' 2>/dev/null
-          find $KERNEL_OUT -name 'wmt_drv.ko' -o -name 'wlan_drv_gen4m.ko' 2>/dev/null | head -5
           exit 0
 
       - name: Collect all modules
