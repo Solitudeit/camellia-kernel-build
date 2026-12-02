@@ -134,9 +134,15 @@ jobs:
           TOPDIR=$PWD/xiaomi
           FLAGS="MTK_COMBO_CHIP=SOC2_1X1 CONNAC_VER=1_0 WLAN_CHIP_ID=6833 MTK_ANDROID_WMT=y MTK_ANDROID_EMI=y CONFIG_MTK_COMBO_WIFI_HIF=axi WIFI_IP_SET=1 MTK_WLAN_SERVICE_PATH=wlan_service/ TOP=$TOPDIR CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH=y"
           echo "参考：设备上存在 fmradio/gps/connfem/wlan/bt 全部模块，且原 wlan_drv_gen4m.ko 含 fw_log 相关符号"
-          for M in common connfem wlan/adaptor wlan/core/gen4m bt/mt66xx/wmt gps fmradio/Build/mt6631_6635; do
+          module=common connfem wlan/adaptor wlan/core/gen4m bt/mt66xx/wmt gps fmradio/Build/mt6631_6635
+          echo "参考：把整个 vendor 树下所有 include 目录一次性传入，避免逐个踩坑"
+          INCS=""
+          for d in $(find $PWD/xiaomi/vendor -type d -name include 2>/dev/null); do INCS="$INCS -I$d"; done
+          INCS="$INCS -I$CONN/common/common_main/include -I$CONN/common/common_main/linux/include -I$CONN/common/debug_utility"
+          echo "include 目录数: $(echo $INCS | tr ' ' '\n' | grep -c '^-I')"
+          for M in $module; do
             echo "==================== $M ===================="
-            EXTRA="-I$CONN/$M/include -I$CONN/$M -I$CONN/common/common_main/include -I$CONN/common/common_main/linux/include -I$CONN/common/debug_utility"
+            EXTRA="-I$CONN/$M/include -I$CONN/$M -I$CONN/$M/os -I$CONN/$M/os/linux $INCS"
             make -j$(nproc) O=out ARCH=arm64 \
               CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
               CROSS_COMPILE=aarch64-linux-gnu- \
