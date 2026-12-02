@@ -102,7 +102,17 @@ jobs:
             camellian_gl_defconfig
           grep -E '^CONFIG_(LOCALVERSION|SYSVIPC|IPC_NS|USER_NS|DEVTMPFS|POSIX_MQUEUE|CGROUP_PIDS|CFS_BANDWIDTH|CGROUP_DEVICE|MACVLAN|NF_TABLES|LTO_CLANG|CFI_CLANG)=' out/.config
 
+      - name: Restore prebuilt kernel image (skip 40min rebuild)
+        id: kcache
+        uses: actions/cache@v4
+        with:
+          path: kernel/out/arch/arm64/boot/Image.gz
+          key: camellia-image-v1-prebuilt
+          restore-keys: |
+            camellia-image-v1-
+
       - name: Build kernel image
+        if: steps.kcache.outputs.cache-hit != 'true'
         run: |
           cd kernel
           export PATH=$PWD/../clang-prebuilt/bin:$PATH
@@ -161,7 +171,14 @@ jobs:
             local DIR=$2
             echo "==================== $NAME ===================="
             cd $DIR
-            make KERNEL_SRC=$KERNEL_SRC M=$DIR all 2>&1 | tail -15
+            # 部分模块目录只有 Kbuild 没有 all: 包装，退回直接调内核 make
+            if ! make KERNEL_SRC=$KERNEL_SRC M=$DIR all 2>&1 | tail -5; then
+              echo "--- 无 all 目标，回退到 kbuild ---"
+              make -C $KERNEL_SRC O=$KERNEL_SRC/out ARCH=arm64 \
+                CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+                LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+                M=$DIR modules TOP=$TOP 2>&1 | tail -15
+            fi
             local RC=${PIPESTATUS[0]}
             cd $KERNEL_SRC
             if [ $RC -ne 0 ]; then echo "!!! $NAME 构建失败 (rc=$RC) !!!"; return 1; fi
