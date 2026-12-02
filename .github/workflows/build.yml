@@ -136,11 +136,12 @@ jobs:
           echo "参考：设备上存在 fmradio/gps/connfem/wlan/bt 全部模块，且原 wlan_drv_gen4m.ko 含 fw_log 相关符号"
           for M in common connfem wlan/adaptor wlan/core/gen4m bt/mt66xx/wmt gps fmradio/Build/mt6631_6635; do
             echo "==================== $M ===================="
+            EXTRA="-I$CONN/$M/include -I$CONN/$M -I$CONN/common/common_main/include -I$CONN/common/common_main/linux/include -I$CONN/common/debug_utility"
             make -j$(nproc) O=out ARCH=arm64 \
               CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
               CROSS_COMPILE=aarch64-linux-gnu- \
               LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-              M=$CONN/$M modules $FLAGS || { echo "!!! $M 构建失败 !!!"; exit 1; }
+              M=$CONN/$M modules $FLAGS KCFLAGS="$EXTRA" || { echo "!!! $M 构建失败 !!!"; exit 1; }
           done
           echo "===== 连接性模块产物 ====="
           find $CONN -name '*.ko' | head -30
