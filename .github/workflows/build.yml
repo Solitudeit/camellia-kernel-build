@@ -150,43 +150,36 @@ jobs:
           export CONFIG_MTK_COMBO_WIFI_HIF=axi CONFIG_MTK_CONN_LTE_IDC_SUPPORT=y
           export TARGET_BUILD_VARIANT=userdebug
           export MTK_PLATFORM=mt6833 MTK_PLATFORM_WMT=mt6833 CONFIG_MTK_PLATFORM=mt6833
-          export TARGET_BOARD_PLATFORM=mt6833 TARGET_BOARD_PLATFORM_WMT=mt6833 CONFIG_ARM64=y
+          export CONFIG_ARM64=y
           export TOP=$PWD/xiaomi
           export KBUILD_OPTIONS="O=$KERNEL_OUT ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip"
-          FAILED=""
 
-          echo "########## wlan_adaptor ##########"
-          cd $CONN/wlan/adaptor
-          make KERNEL_SRC=$KERNEL_SRC M=$CONN/wlan/adaptor all
-          echo "wlan_adaptor rc=$?"
-          cd $KERNEL_SRC
+          # 有 all: 用 make all；否则用 make -C kernel M=... modules
+          build () {
+            NAME=$1; DIR=$2; MODE=$3
+            echo "########## $NAME ($MODE) ##########"
+            if [ "$MODE" = "all" ]; then
+              ( cd $DIR && make KERNEL_SRC=$KERNEL_SRC M=$DIR all )
+            else
+              make -C $KERNEL_SRC O=$KERNEL_OUT ARCH=arm64 \
+                CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+                LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+                M=$DIR modules TOP=$TOP
+            fi
+            echo "$NAME rc=$?"
+          }
 
-          echo "########## wlan_gen4m ##########"
-          cd $CONN/wlan/core/gen4m
-          make KERNEL_SRC=$KERNEL_SRC M=$CONN/wlan/core/gen4m all
-          echo "wlan_gen4m rc=$?"
-          cd $KERNEL_SRC
-
-          echo "########## bt_wmt ##########"
-          cd $CONN/bt/mt66xx/wmt
-          make KERNEL_SRC=$KERNEL_SRC M=$CONN/bt/mt66xx/wmt all
-          echo "bt_wmt rc=$?"
-          cd $KERNEL_SRC
-
-          echo "########## gps ##########"
-          cd $CONN/gps
-          make KERNEL_SRC=$KERNEL_SRC M=$CONN/gps all
-          echo "gps rc=$?"
-          cd $KERNEL_SRC
-
-          echo "########## fmradio ##########"
-          cd $CONN/fmradio/Build/mt6631_6635
-          make KERNEL_SRC=$KERNEL_SRC M=$CONN/fmradio/Build/mt6631_6635 all
-          echo "fmradio rc=$?"
-          cd $KERNEL_SRC
+          build common       $CONN/common            all
+          build connfem      $CONN/connfem           all
+          build wlan_adaptor $CONN/wlan/adaptor      modules
+          build wlan_gen4m   $CONN/wlan/core/gen4m   modules
+          build bt_wmt       $CONN/bt/mt66xx/wmt     modules
+          build gps          $CONN/gps               modules
+          build fmradio      $CONN/fmradio/Build/mt6631_6635 all
 
           echo "########## 全部 .ko ##########"
           find $CONN -name '*.ko' 2>/dev/null
+          find $KERNEL_OUT -name 'wmt_drv.ko' -o -name 'wlan_drv_gen4m.ko' 2>/dev/null | head -5
           exit 0
 
       - name: Collect all modules
