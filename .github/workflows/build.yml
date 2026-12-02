@@ -127,19 +127,12 @@ jobs:
           cp out/arch/arm64/boot/Image.gz $GITHUB_WORKSPACE/artifacts/
           ls -l $GITHUB_WORKSPACE/artifacts/
 
-      - name: Build kernel modules (in-tree)
+      - name: Restore kernel build tree
         run: |
           cd kernel
           export PATH=$PWD/../clang-prebuilt/bin:$PATH
-          make -j$(nproc) O=out ARCH=arm64 \
-            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-            KCFLAGS="-Wno-error" \
-            modules
-          echo "===== 内核自带模块 ====="
-          find out -name '*.ko' | head -20
+          make O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip modules_prepare
+          echo "modules_prepare done"
 
       - name: Build connectivity modules
         shell: bash
