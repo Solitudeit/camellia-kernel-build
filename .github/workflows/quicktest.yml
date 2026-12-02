@@ -1,0 +1,132 @@
+name: Quick Test - Connectivity Modules
+
+on:
+  workflow_dispatch:
+    inputs:
+      module:
+        description: "要测试的模块"
+        required: false
+        default: "wlan/adaptor"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          repository: cristidclxvi/android_kernel_xiaomi_camellia
+          ref: aa8ed47d4ad9562e403b02836e37993c4b4ac154
+          fetch-depth: 1
+          path: kernel
+
+      - name: Checkout connectivity modules source
+        uses: actions/checkout@v4
+        with:
+          repository: cristidclxvi/android_kernel_modules_xiaomi_camellia
+          ref: lineage-23.2
+          fetch-depth: 1
+          path: kernel/xiaomi/vendor
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev build-essential git
+          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu || true
+          sudo apt-get install -y libtinfo5 || true
+
+      - name: Fetch clang-r383902
+        run: |
+          git clone --depth 1 https://github.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-6443078.git clang-prebuilt
+
+      - name: Patch and configure
+        run: |
+          cd kernel
+          DC=arch/arm64/configs/camellian_gl_defconfig
+          sed -i 's/\r$//' arch/arm64/Makefile $DC
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-perf-10073-gaa8ed47d4ad9"/' $DC
+          sed -i 's/^CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' $DC
+          sed -i '/^AS[[:space:]]*+=[[:space:]]*-EL/d' arch/arm64/Makefile
+          sed -i '/^LD[[:space:]]*+=[[:space:]]*-EL/d' arch/arm64/Makefile
+          sed -i '/^LDFLAGS[[:space:]]*+=[[:space:]]*-maarch64linux$/d' arch/arm64/Makefile
+          sed -i '/^AS[[:space:]]*+=[[:space:]]*-EB/d' arch/arm64/Makefile
+          sed -i '/^LD[[:space:]]*+=[[:space:]]*-EB/d' arch/arm64/Makefile
+          sed -i '/^LDFLAGS[[:space:]]*+=[[:space:]]*-maarch64linuxb$/d' arch/arm64/Makefile
+          cat >> $DC <<'CFGEOF'
+          CONFIG_SYSVIPC=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_IPC_NS=y
+          CONFIG_USER_NS=y
+          CONFIG_DEVTMPFS=y
+          CONFIG_CGROUP_PIDS=y
+          CONFIG_CFS_BANDWIDTH=y
+          CONFIG_CGROUP_DEVICE=y
+          CONFIG_NET_CLS_CGROUP=y
+          CONFIG_MACVLAN=y
+          CONFIG_NF_TABLES=y
+          CONFIG_NF_NAT_IPV6=y
+          CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_TMPFS_POSIX_ACL=y
+          CFGEOF
+          git config user.email ci@local; git config user.name ci
+          git add -A; git commit -m prep || true
+          echo "===== 头文件存在性确认 ====="
+          ls -l xiaomi/vendor/mediatek/kernel_modules/connectivity/wlan/adaptor/include/ || echo "MISSING include dir"
+
+      - name: Prepare kernel modules
+        run: |
+          cd kernel
+          export PATH=$PWD/../clang-prebuilt/bin:$PATH
+          make O=out ARCH=arm64 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            camellian_gl_defconfig
+          make -j$(nproc) O=out ARCH=arm64 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            modules_prepare
+
+      - name: Show what the adaptor Makefile computes
+        run: |
+          cd kernel
+          CONN=$PWD/xiaomi/vendor/mediatek/kernel_modules/connectivity
+          echo "CONN=$CONN"
+          echo "--- adaptor 目录内容 ---"
+          ls $CONN/wlan/adaptor | head -20
+          echo "--- include 目录 ---"
+          ls $CONN/wlan/adaptor/include
+          echo "--- 试跑 dry-run 看 include 路径 ---"
+          export PATH=$PWD/../clang-prebuilt/bin:$PATH
+          make O=out ARCH=arm64 CC=clang LD=ld.lld CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            M=$CONN/wlan/adaptor modules TOP=$PWD/xiaomi \
+            CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH=y \
+            CONFIG_MTK_CONN_LTE_IDC_SUPPORT=y CONNAC_VER=1_0 MTK_COMBO_CHIP=SOC2_1X1 \
+            WLAN_CHIP_ID=6833 MTK_ANDROID_WMT=y MTK_ANDROID_EMI=y \
+            CONFIG_MTK_COMBO_WIFI_HIF=axi WIFI_IP_SET=1 MTK_WLAN_SERVICE_PATH=wlan_service/ \
+            -n 2>&1 | grep -m3 'fw_log_ics.c' | tr ' ' '\n' | grep '^-I' | head -40 || echo "no -I found"
+
+      - name: Build wlan/adaptor
+        run: |
+          cd kernel
+          export PATH=$PWD/../clang-prebuilt/bin:$PATH
+          CONN=$PWD/xiaomi/vendor/mediatek/kernel_modules/connectivity
+          make -j$(nproc) O=out ARCH=arm64 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            M=$CONN/wlan/adaptor modules \
+            TOP=$PWD/xiaomi \
+            CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH=y \
+            CONFIG_MTK_CONN_LTE_IDC_SUPPORT=y \
+            CONNAC_VER=1_0 MTK_COMBO_CHIP=SOC2_1X1 WLAN_CHIP_ID=6833 \
+            MTK_ANDROID_WMT=y MTK_ANDROID_EMI=y \
+            CONFIG_MTK_COMBO_WIFI_HIF=axi WIFI_IP_SET=1 MTK_WLAN_SERVICE_PATH=wlan_service/ \
+            KCFLAGS="-I$CONN/wlan/adaptor/include" \
+            2>&1 | tail -30
+          echo "===== 产物 ====="
+          find $CONN -name '*.ko' -o -name '*.o' | head -20
