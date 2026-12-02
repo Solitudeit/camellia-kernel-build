@@ -154,42 +154,39 @@ jobs:
           export TARGET_BUILD_VARIANT=userdebug MTK_PLATFORM=mt6833
           export TARGET_BOARD_PLATFORM=mt6833 TARGET_BOARD_PLATFORM_WMT=mt6833 CONFIG_ARM64=y
           export TOP=$PWD/xiaomi
-          INCS=""
-          for d in $(find $PWD/xiaomi/vendor -type f -name '*.h' -printf '%h\n' 2>/dev/null | sort -u); do INCS="$INCS -I$d"; done
-          INCS="$INCS -I$CONN/common/common_main/include -I$CONN/common/common_main/linux/include -I$CONN/common/debug_utility"
-          INCS=$(echo $INCS | tr ' ' '\n' | sort -u | tr '\n' ' ')
-          echo "include dirs: $(echo $INCS | tr ' ' '\n' | grep -c '^-I')"
 
           FAILED=0
           build_one () {
             NAME=$1
             DIR=$2
+            EXTRA_INC=$3
             echo "==================== $NAME ===================="
             if [ ! -d "$DIR" ]; then echo "!!! $NAME 目录不存在 !!!"; FAILED=1; return; fi
             ( cd $DIR && make KERNEL_SRC=$KERNEL_SRC M=$DIR all ) > /tmp/$NAME.log 2>&1
             RC=$?
             if [ $RC -ne 0 ]; then
               echo "  all 目标失败(rc=$RC)，改用 kbuild 直调"
-              make -C $KERNEL_SRC O=$KERNEL_SRC/out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip M=$DIR modules TOP=$TOP KCFLAGS="$INCS" > /tmp/$NAME.ko.log 2>&1
+              make -C $KERNEL_SRC O=$KERNEL_SRC/out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip M=$DIR modules TOP=$TOP KCFLAGS="$EXTRA_INC" > /tmp/$NAME.ko.log 2>&1
               RC2=$?
               if [ $RC2 -ne 0 ]; then
-                echo "!!! $NAME 两种方式都失败 !!!"
-                tail -12 /tmp/$NAME.ko.log
+                echo "!!! $NAME 失败 !!!"
+                tail -10 /tmp/$NAME.ko.log
                 FAILED=1
                 return
               fi
             fi
-            KO=$(find $DIR -name '*.ko' 2>/dev/null | head -3)
-            echo "--- $NAME OK --- 产物: ${KO:-无}"
+            KO=$(find $DIR -name '*.ko' 2>/dev/null | head -2)
+            echo "--- $NAME OK --- ${KO:-无 .ko}"
           }
 
-          build_one common       $CONN/common
-          build_one connfem      $CONN/connfem
-          build_one wlan_adaptor $CONN/wlan/adaptor
-          build_one wlan_gen4m   $CONN/wlan/core/gen4m
-          build_one bt_wmt       $CONN/bt/mt66xx/wmt
-          build_one gps          $CONN/gps
-          build_one fmradio      $CONN/fmradio/Build/mt6631_6635
+          COMMON_INC="-I$CONN/common/common_main/include -I$CONN/common/common_main/linux/include"
+          build_one common       $CONN/common       ""
+          build_one connfem      $CONN/connfem      ""
+          build_one wlan_adaptor $CONN/wlan/adaptor "-I$CONN/wlan/adaptor/include $COMMON_INC"
+          build_one wlan_gen4m   $CONN/wlan/core/gen4m "-I$CONN/wlan/core/gen4m/include -I$CONN/wlan/core/gen4m/os -I$CONN/wlan/adaptor/include $COMMON_INC"
+          build_one bt_wmt       $CONN/bt/mt66xx/wmt "-I$CONN/bt/mt66xx/wmt/include $COMMON_INC"
+          build_one gps          $CONN/gps           "-I$CONN/gps $COMMON_INC"
+          build_one fmradio      $CONN/fmradio/Build/mt6631_6635 "-I$CONN/fmradio/Build/mt6631_6635 $COMMON_INC"
 
           echo "===== 全部连接性模块产物 ====="
           find $CONN -name '*.ko' | head -30
