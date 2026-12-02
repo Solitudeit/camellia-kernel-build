@@ -1,4 +1,4 @@
-name: Build Camellia Kernel with Droidspaces
+name: Build Camellia Kernel + Modules (Droidspaces)
 
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 300
 
     steps:
       - name: Checkout kernel source (exact commit from device)
@@ -16,6 +16,14 @@ jobs:
           ref: aa8ed47d4ad9562e403b02836e37993c4b4ac154
           fetch-depth: 1
           path: kernel
+
+      - name: Checkout connectivity modules source
+        uses: actions/checkout@v4
+        with:
+          repository: cristidclxvi/android_kernel_modules_xiaomi_camellia
+          ref: lineage-23.2
+          fetch-depth: 1
+          path: kernel/xiaomi/vendor
 
       - name: Install dependencies
         run: |
@@ -27,25 +35,17 @@ jobs:
       - name: Fetch clang-r383902 build 6443078 (same toolchain as ROM)
         run: |
           git clone --depth 1 https://github.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-6443078.git clang-prebuilt
-          echo "===== clang version ====="
           ./clang-prebuilt/bin/clang --version
 
       - name: Patch defconfig
         run: |
           cd kernel
           DC=arch/arm64/configs/camellian_gl_defconfig
-
-          # 该仓库文件使用 CRLF 换行，必须先规范化，否则 sed 的 $ 锚点无法匹配
-          echo "===== CRLF 检查 ====="
-          file arch/arm64/Makefile $DC
           sed -i 's/\r$//' arch/arm64/Makefile $DC
-          echo "规范化完成"
 
-          # 1) 锁定内核版本字符串，必须与设备上 11 个 .ko 的 vermagic 完全一致
           sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-perf-10073-gaa8ed47d4ad9"/' $DC
           sed -i 's/^CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' $DC
 
-          # 2) 移除 LLVM/lld 不接受的 binutils 专用参数
           sed -i '/^AS[[:space:]]*+=[[:space:]]*-EL/d' arch/arm64/Makefile
           sed -i '/^LD[[:space:]]*+=[[:space:]]*-EL/d' arch/arm64/Makefile
           sed -i '/^LDFLAGS[[:space:]]*+=[[:space:]]*-maarch64linux$/d' arch/arm64/Makefile
@@ -53,7 +53,6 @@ jobs:
           sed -i '/^LD[[:space:]]*+=[[:space:]]*-EB/d' arch/arm64/Makefile
           sed -i '/^LDFLAGS[[:space:]]*+=[[:space:]]*-maarch64linuxb$/d' arch/arm64/Makefile
 
-          # 3) 追加 Droidspaces 必需配置
           cat >> $DC <<'CFGEOF'
           # ==== Droidspaces / LXC container support ====
           CONFIG_SYSVIPC=y
@@ -75,16 +74,14 @@ jobs:
 
           echo "===== 版本设置 ====="
           grep -n 'LOCALVERSION' $DC
-
-          echo "===== Makefile 残留检查（必须为空）====="
+          echo "===== Makefile 残留检查 ====="
           if grep -n -- '-EL$\|-EB$\|maarch64linux' arch/arm64/Makefile; then
-            echo "!!! 仍有残留，构建会失败 !!!"
-            exit 1
+            echo "!!! 残留，退出 !!!"; exit 1
           else
-            echo "OK: Makefile 已清理干净"
+            echo "OK"
           fi
 
-      - name: Commit patches (avoid '+' suffix in version string)
+      - name: Commit patches (clean tree, avoid '+' in version)
         run: |
           cd kernel
           git config user.email "ci@local"
@@ -92,9 +89,7 @@ jobs:
           git add -A
           git commit -m "droidspaces: enable LXC container support" || echo "nothing to commit"
           echo "===== 工作区状态（应为空）====="
-          git status --porcelain || true
-          echo "===== 版本号预检 ====="
-          scripts/setlocalversion
+          git status --porcelain
 
       - name: Configure kernel
         run: |
@@ -105,10 +100,9 @@ jobs:
             CROSS_COMPILE=aarch64-linux-gnu- \
             LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             camellian_gl_defconfig
-          echo "===== 关键配置确认 ====="
           grep -E '^CONFIG_(LOCALVERSION|SYSVIPC|IPC_NS|USER_NS|DEVTMPFS|POSIX_MQUEUE|CGROUP_PIDS|CFS_BANDWIDTH|CGROUP_DEVICE|MACVLAN|NF_TABLES|LTO_CLANG|CFI_CLANG)=' out/.config
 
-      - name: Build kernel
+      - name: Build kernel image
         run: |
           cd kernel
           export PATH=$PWD/../clang-prebuilt/bin:$PATH
@@ -119,11 +113,53 @@ jobs:
             LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             Image.gz
 
-      - name: Verify result
+      - name: Build kernel modules (in-tree)
+        run: |
+          cd kernel
+          export PATH=$PWD/../clang-prebuilt/bin:$PATH
+          make -j$(nproc) O=out ARCH=arm64 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            modules
+          echo "===== 内核自带模块 ====="
+          find out -name '*.ko' | head -20
+
+      - name: Build connectivity modules (out-of-tree)
+        run: |
+          cd kernel
+          export PATH=$PWD/../clang-prebuilt/bin:$PATH
+          CONN=$PWD/xiaomi/vendor/mediatek/kernel_modules/connectivity
+          FLAGS="MTK_COMBO_CHIP=SOC2_1X1 CONNAC_VER=1_0 WLAN_CHIP_ID=6833 MTK_ANDROID_WMT=y MTK_ANDROID_EMI=y CONFIG_MTK_COMBO_WIFI_HIF=axi WIFI_IP_SET=1 MTK_WLAN_SERVICE_PATH=wlan_service/"
+          for M in common connfem wlan/adaptor wlan/core/gen4m bt/mt66xx/wmt gps fmradio/Build/mt6631_6635; do
+            echo "==================== $M ===================="
+            make -j$(nproc) O=out ARCH=arm64 \
+              CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+              CROSS_COMPILE=aarch64-linux-gnu- \
+              LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+              M=$CONN/$M modules $FLAGS || { echo "!!! $M 构建失败 !!!"; exit 1; }
+          done
+          echo "===== 连接性模块产物 ====="
+          find $CONN -name '*.ko' | head -30
+
+      - name: Collect all modules
+        run: |
+          mkdir -p outko
+          find kernel/out kernel/xiaomi/vendor -name '*.ko' -exec cp {} outko/ \;
+          echo "===== 收集到的模块 ====="
+          ls -l outko/
+          echo "===== vermagic 检查 ====="
+          for f in outko/*.ko; do
+            b=$(basename $f)
+            v=$(strings $f | grep -m1 'vermagic=')
+            printf '%-28s %s\n' "$b" "$v"
+          done
+
+      - name: Verify kernel version string
         run: |
           cd kernel
           ls -l out/arch/arm64/boot/Image.gz
-          echo "===== 内核版本字符串 ====="
           zcat out/arch/arm64/boot/Image.gz | strings | grep -m1 'Linux version'
 
       - name: Upload kernel image
@@ -133,7 +169,14 @@ jobs:
           path: kernel/out/arch/arm64/boot/Image.gz
           if-no-files-found: error
 
-      - name: Upload symbol table
+      - name: Upload modules
+        uses: actions/upload-artifact@v4
+        with:
+          name: camellia-modules
+          path: outko/*.ko
+          if-no-files-found: error
+
+      - name: Upload symvers
         if: always()
         uses: actions/upload-artifact@v4
         with:
