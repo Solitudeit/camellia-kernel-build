@@ -143,6 +143,7 @@ jobs:
           KERNEL_SRC=$PWD
           KERNEL_OUT=$PWD/out
           CONN=$PWD/xiaomi/vendor/mediatek/kernel_modules/connectivity
+          G4M=$CONN/wlan/core/gen4m
           export MTK_COMBO_CHIP=SOC2_1X1 CONNAC_VER=1_0 WLAN_CHIP_ID=6833
           export MTK_ANDROID_WMT=y MTK_ANDROID_EMI=y WIFI_IP_SET=1
           export MTK_WLAN_SERVICE_PATH=wlan_service/ CONFIG_MTK_COMBO=y
@@ -153,22 +154,25 @@ jobs:
           export CONFIG_ARM64=y
           export TOP=$PWD/xiaomi
 
-          KMAKE="make -C $KERNEL_SRC O=$KERNEL_OUT ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip"
-
-          echo "########## wlan_adaptor ##########"
-          $KMAKE M=$CONN/wlan/adaptor modules TOP=$TOP \
-            KCFLAGS="-I$CONN/wlan/adaptor/include -I$CONN/common/common_main/include -I$CONN/common/common_main/linux/include -I$CONN/common/debug_utility -I$CONN/wlan/adaptor"
-          echo "wlan_adaptor rc=$?"
+          # gen4m 把所有含 .h 的目录全收进来，一次性解决所有 include
+          G4MINC=""
+          for d in $(find $G4M -type f -name '*.h' -printf '%h\n' 2>/dev/null | sort -u); do G4MINC="$G4MINC -I$d"; done
+          G4MINC="$G4MINC -I$CONN/wlan/adaptor/include -I$CONN/connfem/include"
+          G4MINC="$G4MINC -I$CONN/common/common_main/include -I$CONN/common/common_main/linux/include -I$CONN/common/debug_utility"
+          G4MINC="$G4MINC -I$KERNEL_SRC/drivers/misc/mediatek/include -I$KERNEL_SRC/drivers/misc/mediatek/include/mt-plat"
+          G4MINC="$G4MINC -I$KERNEL_SRC/drivers/misc/mediatek/base/power/include -I$KERNEL_SRC/drivers/misc/mediatek/performance/include"
+          G4MINC="$G4MINC -I$KERNEL_SRC/drivers/misc/mediatek/emi/mt6833 -I$KERNEL_SRC/drivers/misc/mediatek/emi/submodule"
+          G4MINC="$G4MINC -I$KERNEL_SRC/drivers/misc/mediatek/pmic/include -I$KERNEL_SRC/drivers/misc/mediatek/power_throttling"
+          G4MINC="$G4MINC -I$KERNEL_SRC/drivers/misc/mediatek/mddp/include -I$KERNEL_SRC/drivers/misc/mediatek/connectivity/common"
+          G4MINC="$G4MINC -I$KERNEL_SRC/drivers/devfreq -I$KERNEL_SRC/net"
+          echo "gen4m include dirs: $(echo $G4MINC | tr ' ' '\n' | grep -c '^-I')"
 
           echo "########## wlan_gen4m ##########"
-          $KMAKE M=$CONN/wlan/core/gen4m modules TOP=$TOP \
-            KCFLAGS="-I$CONN/wlan/core/gen4m/os/linux/include -I$CONN/wlan/core/gen4m/os -I$CONN/wlan/core/gen4m/os/linux -I$CONN/wlan/core/gen4m/include -I$CONN/wlan/core/gen4m/include/nic -I$CONN/wlan/core/gen4m/include/mgmt -I$CONN/wlan/core/gen4m/include/chips -I$CONN/wlan/adaptor/include -I$CONN/connfem/include -I$CONN/common/common_main/include -I$CONN/common/common_main/linux/include -I$KERNEL_SRC/drivers/misc/mediatek/include -I$KERNEL_SRC/drivers/misc/mediatek/include/mt-plat -I$KERNEL_SRC/drivers/misc/mediatek/base/power/include -I$KERNEL_SRC/drivers/misc/mediatek/performance/include -I$KERNEL_SRC/net -I$KERNEL_SRC/drivers/devfreq"
+          make -C $KERNEL_SRC O=$KERNEL_OUT ARCH=arm64 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            M=$G4M modules TOP=$TOP KCFLAGS="$G4MINC"
           echo "wlan_gen4m rc=$?"
-
-          echo "########## bt_wmt ##########"
-          $KMAKE M=$CONN/bt/mt66xx/wmt modules TOP=$TOP \
-            KCFLAGS="-I$CONN/bt/mt66xx/include/btif -I$CONN/bt/mt66xx/wmt -I$CONN/common/common_main/include -I$CONN/common/common_main/linux/include -I$CONN/common/debug_utility -I$KERNEL_SRC/drivers/misc/mediatek/include -I$KERNEL_SRC/drivers/misc/mediatek/include/mt-plat"
-          echo "bt_wmt rc=$?"
 
           echo "########## 全部 .ko ##########"
           find $CONN -name '*.ko' 2>/dev/null
