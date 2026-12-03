@@ -6,16 +6,20 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 180
 
     steps:
+      # Exact LineageOS directory geometry:
+      #   kernel/xiaomi/camellia  (KERNEL_SRC / srctree)
+      #   kernel/xiaomi/vendor    (connectivity ext modules, TOP=$(srctree)/..)
+      #   kernel/xiaomi/out       (KERNEL_OUT / objtree, sibling so ../vendor/... matches both srctree and objtree)
       - name: Checkout kernel source (exact commit from device)
         uses: actions/checkout@v4
         with:
           repository: cristidclxvi/android_kernel_xiaomi_camellia
           ref: aa8ed47d4ad9562e403b02836e37993c4b4ac154
           fetch-depth: 1
-          path: kernel
+          path: kernel/xiaomi/camellia
 
       - name: Checkout connectivity modules source
         uses: actions/checkout@v4
@@ -28,8 +32,9 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison flex libssl-dev libelf-dev build-essential zip unzip git wget curl python3
-          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu || true
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev build-essential \
+            zip unzip git wget curl python3 kmod binutils \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
           sudo apt-get install -y libtinfo5 || sudo apt-get install -y libncurses5 || true
 
       - name: Fetch clang-r383902 build 6443078 (same toolchain as ROM)
@@ -37,15 +42,18 @@ jobs:
           git clone --depth 1 https://github.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-6443078.git clang-prebuilt
           ./clang-prebuilt/bin/clang --version
 
-      - name: Patch defconfig
+      - name: Patch defconfig and Makefile
         run: |
-          cd kernel
+          set -euo pipefail
+          cd kernel/xiaomi/camellia
           DC=arch/arm64/configs/camellian_gl_defconfig
-          sed -i 's/\r$//' arch/arm64/Makefile $DC
+          sed -i 's/\r$//' arch/arm64/Makefile "$DC"
 
-          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-perf-10073-gaa8ed47d4ad9"/' $DC
-          sed -i 's/^CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' $DC
+          # Match official LineageOS 23.2 release string exactly (no '+' suffix, no NUL truncation)
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-perf-10073-gaa8ed47d4ad9"/' "$DC"
+          sed -i 's/^CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' "$DC"
 
+          # Strip GNU ld flags incompatible with ld.lld
           sed -i '/^AS[[:space:]]*+=[[:space:]]*-EL/d' arch/arm64/Makefile
           sed -i '/^LD[[:space:]]*+=[[:space:]]*-EL/d' arch/arm64/Makefile
           sed -i '/^LDFLAGS[[:space:]]*+=[[:space:]]*-maarch64linux$/d' arch/arm64/Makefile
@@ -53,7 +61,11 @@ jobs:
           sed -i '/^LD[[:space:]]*+=[[:space:]]*-EB/d' arch/arm64/Makefile
           sed -i '/^LDFLAGS[[:space:]]*+=[[:space:]]*-maarch64linuxb$/d' arch/arm64/Makefile
 
-          cat >> $DC <<'CFGEOF'
+          # Build br_netfilter directly into kernel so /proc/sys/net/bridge is always present at boot
+          sed -i '/^CONFIG_BRIDGE_NETFILTER=/d' "$DC"
+          sed -i '/^# CONFIG_BRIDGE_NETFILTER is not set/d' "$DC"
+
+          cat >> "$DC" <<'CFGEOF'
           # ==== Droidspaces / LXC container support ====
           CONFIG_SYSVIPC=y
           CONFIG_POSIX_MQUEUE=y
@@ -65,6 +77,7 @@ jobs:
           CONFIG_CGROUP_DEVICE=y
           CONFIG_NET_CLS_CGROUP=y
           CONFIG_MACVLAN=y
+          CONFIG_BRIDGE_NETFILTER=y
           CONFIG_NF_TABLES=y
           CONFIG_NF_NAT_IPV6=y
           CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
@@ -72,149 +85,244 @@ jobs:
           CONFIG_TMPFS_POSIX_ACL=y
           CFGEOF
 
-          echo "===== 版本设置 ====="
-          grep -n 'LOCALVERSION' $DC
-          echo "===== Makefile 残留检查 ====="
-          if grep -n -- '-EL$\|-EB$\|maarch64linux' arch/arm64/Makefile; then
-            echo "!!! 残留，退出 !!!"; exit 1
-          else
-            echo "OK"
-          fi
-
-      - name: Commit patches (clean tree, avoid '+' in version)
-        run: |
-          cd kernel
           git config user.email "ci@local"
           git config user.name "ci"
           git add -A
-          git commit -m "droidspaces: enable LXC container support" || echo "nothing to commit"
-          echo "===== 工作区状态（应为空）====="
+          git commit -m "droidspaces: enable LXC container support and built-in br_netfilter"
           git status --porcelain
 
-      - name: Configure kernel
+      - name: Configure kernel & verify exact kernelrelease (fail-fast)
         run: |
-          cd kernel
-          export PATH=$PWD/../clang-prebuilt/bin:$PATH
-          make O=out ARCH=arm64 \
+          set -euo pipefail
+          KERNEL_SRC="$GITHUB_WORKSPACE/kernel/xiaomi/camellia"
+          KERNEL_OUT="$GITHUB_WORKSPACE/kernel/xiaomi/out"
+          mkdir -p "$KERNEL_OUT"
+          export PATH="$GITHUB_WORKSPACE/clang-prebuilt/bin:$PATH"
+
+          make -C "$KERNEL_SRC" O="$KERNEL_OUT" ARCH=arm64 \
+            LOCALVERSION= \
             CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- \
             LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             camellian_gl_defconfig
-          grep -E '^CONFIG_(LOCALVERSION|SYSVIPC|IPC_NS|USER_NS|DEVTMPFS|POSIX_MQUEUE|CGROUP_PIDS|CFS_BANDWIDTH|CGROUP_DEVICE|MACVLAN|NF_TABLES|LTO_CLANG|CFI_CLANG)=' out/.config
 
-      - name: Restore prebuilt kernel image (skip 40min rebuild)
-        id: kcache
-        uses: actions/cache@v4
-        with:
-          path: kernel/out/arch/arm64/boot/Image.gz
-          key: camellia-image-v1-prebuilt
-          restore-keys: |
-            camellia-image-v1-
-
-      - name: Build kernel image
-        if: steps.kcache.outputs.cache-hit != 'true'
-        run: |
-          cd kernel
-          export PATH=$PWD/../clang-prebuilt/bin:$PATH
-          make -j$(nproc) O=out ARCH=arm64 \
+          KREL=$(make -s -C "$KERNEL_SRC" O="$KERNEL_OUT" ARCH=arm64 \
+            LOCALVERSION= \
             CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-            Image.gz
-          echo "===== 立刻备份内核产物，避免后续步骤失败丢失 ====="
-          mkdir -p $GITHUB_WORKSPACE/artifacts
-          cp out/arch/arm64/boot/Image.gz $GITHUB_WORKSPACE/artifacts/
-          ls -l $GITHUB_WORKSPACE/artifacts/
+            kernelrelease)
+          echo "kernelrelease=[$KREL]"
+          if [ "$KREL" != "4.14.357-openela-perf-10073-gaa8ed47d4ad9" ]; then
+            echo "FATAL: kernelrelease mismatch! Expected 4.14.357-openela-perf-10073-gaa8ed47d4ad9, got [$KREL]"
+            exit 1
+          fi
 
-      - name: Restore kernel build tree
+          echo "===== Key config verification ====="
+          grep -E '^CONFIG_(LOCALVERSION|LOCALVERSION_AUTO|SYSVIPC|IPC_NS|USER_NS|DEVTMPFS|POSIX_MQUEUE|CGROUP_PIDS|CFS_BANDWIDTH|CGROUP_DEVICE|NET_CLS_CGROUP|CGROUP_NET_CLASSID|MACVLAN|BRIDGE|BRIDGE_NETFILTER|NF_TABLES|NF_NAT_IPV6|NETFILTER_XT_MATCH_ADDRTYPE|TMPFS_XATTR|TMPFS_POSIX_ACL|LTO_CLANG|MODVERSIONS)=' "$KERNEL_OUT/.config"
+
+          # Ensure bridge netfilter is built-in
+          grep -q '^CONFIG_BRIDGE_NETFILTER=y$' "$KERNEL_OUT/.config"
+
+      - name: Build kernel Image.gz and in-tree modules (with Module.symvers)
         run: |
-          cd kernel
-          export PATH=$PWD/../clang-prebuilt/bin:$PATH
-          make O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip modules_prepare
-          echo "modules_prepare done"
+          set -euo pipefail
+          KERNEL_SRC="$GITHUB_WORKSPACE/kernel/xiaomi/camellia"
+          KERNEL_OUT="$GITHUB_WORKSPACE/kernel/xiaomi/out"
+          export PATH="$GITHUB_WORKSPACE/clang-prebuilt/bin:$PATH"
 
-      - name: Build connectivity modules
+          COMMON_ARGS=(
+            -C "$KERNEL_SRC"
+            O="$KERNEL_OUT"
+            ARCH=arm64
+            LOCALVERSION=
+            CC=clang
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            LD=ld.lld
+            NM=llvm-nm
+            AR=llvm-ar
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+          )
+
+          echo "===== Building Image.gz ====="
+          make -j"$(nproc)" "${COMMON_ARGS[@]}" Image.gz
+
+          echo "===== Building in-tree modules & generating Module.symvers ====="
+          make -j"$(nproc)" "${COMMON_ARGS[@]}" KCFLAGS="-Wno-error" modules
+
+          ls -lh "$KERNEL_OUT/arch/arm64/boot/Image.gz" "$KERNEL_OUT/Module.symvers"
+          echo "Module.symvers line count: $(wc -l < "$KERNEL_OUT/Module.symvers")"
+          grep -E '\bmodule_layout\b' "$KERNEL_OUT/Module.symvers"
+
+      - name: Build all 7 MTK connectivity modules (exact BoardConfig.mk order)
         shell: bash
         run: |
-          set +e
-          cd kernel
-          export PATH=$PWD/../clang-prebuilt/bin:$PATH
-          KERNEL_SRC=$PWD
-          KERNEL_OUT=$PWD/out
-          CONN=$PWD/xiaomi/vendor/mediatek/kernel_modules/connectivity
-          G4M=$CONN/wlan/core/gen4m
-          export MTK_COMBO_CHIP=SOC2_1X1 CONNAC_VER=1_0 WLAN_CHIP_ID=6833
-          export MTK_ANDROID_WMT=y MTK_ANDROID_EMI=y WIFI_IP_SET=1
-          export MTK_WLAN_SERVICE_PATH=wlan_service/ CONFIG_MTK_COMBO=y
-          export CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH=y
-          export CONFIG_MTK_COMBO_WIFI_HIF=axi CONFIG_MTK_CONN_LTE_IDC_SUPPORT=y
-          export TARGET_BUILD_VARIANT=userdebug
-          export MTK_PLATFORM=mt6833 MTK_PLATFORM_WMT=mt6833 CONFIG_MTK_PLATFORM=mt6833
-          export CONFIG_ARM64=y
-          export TOP=$PWD/xiaomi
+          set -euo pipefail
+          KERNEL_SRC="$GITHUB_WORKSPACE/kernel/xiaomi/camellia"
+          KERNEL_OUT="$GITHUB_WORKSPACE/kernel/xiaomi/out"
+          MOD_STAGE="$GITHUB_WORKSPACE/mod_stage"
+          mkdir -p "$MOD_STAGE"
+          export PATH="$GITHUB_WORKSPACE/clang-prebuilt/bin:$PATH"
 
-          # gen4m 把所有含 .h 的目录全收进来，一次性解决所有 include
-          G4MINC=""
-          for d in $(find $G4M -type f -name '*.h' -printf '%h\n' 2>/dev/null | sort -u); do G4MINC="$G4MINC -I$d"; done
-          G4MINC="$G4MINC -I$CONN/wlan/adaptor/include -I$CONN/connfem/include"
-          G4MINC="$G4MINC -I$CONN/common/common_main/include -I$CONN/common/common_main/linux/include -I$CONN/common/debug_utility"
-          G4MINC="$G4MINC -I$KERNEL_SRC/drivers/misc/mediatek/include -I$KERNEL_SRC/drivers/misc/mediatek/include/mt-plat"
-          G4MINC="$G4MINC -I$KERNEL_SRC/drivers/misc/mediatek/base/power/include -I$KERNEL_SRC/drivers/misc/mediatek/performance/include"
-          G4MINC="$G4MINC -I$KERNEL_SRC/drivers/misc/mediatek/emi/mt6833 -I$KERNEL_SRC/drivers/misc/mediatek/emi/submodule"
-          G4MINC="$G4MINC -I$KERNEL_SRC/drivers/misc/mediatek/pmic/include -I$KERNEL_SRC/drivers/misc/mediatek/power_throttling"
-          G4MINC="$G4MINC -I$KERNEL_SRC/drivers/misc/mediatek/mddp/include -I$KERNEL_SRC/drivers/misc/mediatek/connectivity/common"
-          G4MINC="$G4MINC -I$KERNEL_SRC/drivers/devfreq -I$KERNEL_SRC/net"
-          echo "gen4m include dirs: $(echo $G4MINC | tr ' ' '\n' | grep -c '^-I')"
+          COMMON_ARGS=(
+            -C "$KERNEL_SRC"
+            O="$KERNEL_OUT"
+            ARCH=arm64
+            LOCALVERSION=
+            CC=clang
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            LD=ld.lld
+            NM=llvm-nm
+            AR=llvm-ar
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            DEPMOD=true
+            MTK_COMBO_CHIP=SOC2_1X1
+            CONNAC_VER=1_0
+            WLAN_CHIP_ID=6833
+            MTK_ANDROID_WMT=y
+            MTK_ANDROID_EMI=y
+            CONFIG_MTK_COMBO_WIFI_HIF=axi
+            WIFI_IP_SET=1
+            MTK_WLAN_SERVICE_PATH=wlan_service/
+          )
 
-          echo "########## wlan_gen4m ##########"
-          make -C $KERNEL_SRC O=$KERNEL_OUT ARCH=arm64 \
-            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            LD=ld.lld NM=llvm-nm AR=llvm-ar OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-            M=$G4M modules TOP=$TOP KCFLAGS="$G4MINC"
-          echo "wlan_gen4m rc=$?"
+          CORE_MODS=(
+            common
+            connfem
+            wlan/adaptor
+            wlan/core/gen4m
+            bt/mt66xx/wmt
+            gps
+          )
 
-          echo "########## 全部 .ko ##########"
-          find $CONN -name '*.ko' 2>/dev/null
-          exit 0
-
-      - name: Collect all modules
-        run: |
-          mkdir -p outko
-          find kernel/out kernel/xiaomi/vendor -name '*.ko' -exec cp {} outko/ \;
-          echo "===== 收集到的模块 ====="
-          ls -l outko/
-          echo "===== vermagic 检查 ====="
-          for f in outko/*.ko; do
-            b=$(basename $f)
-            v=$(strings $f | grep -m1 'vermagic=')
-            printf '%-28s %s\n' "$b" "$v"
+          for submod in "${CORE_MODS[@]}"; do
+            echo "========== Building $submod =========="
+            MREL="../vendor/mediatek/kernel_modules/connectivity/$submod"
+            make -j"$(nproc)" "${COMMON_ARGS[@]}" M="$MREL" modules
+            make "${COMMON_ARGS[@]}" M="$MREL" INSTALL_MOD_PATH="$MOD_STAGE" INSTALL_MOD_STRIP=1 modules_install
           done
 
-      - name: Verify kernel version string
-        run: |
-          cd kernel
-          ls -l out/arch/arm64/boot/Image.gz
-          zcat out/arch/arm64/boot/Image.gz | strings | grep -m1 'Linux version'
+          echo "========== Building fmradio/Build/mt6631_6635 (optional) =========="
+          MREL="../vendor/mediatek/kernel_modules/connectivity/fmradio/Build/mt6631_6635"
+          if make -j"$(nproc)" "${COMMON_ARGS[@]}" M="$MREL" modules; then
+            make "${COMMON_ARGS[@]}" M="$MREL" INSTALL_MOD_PATH="$MOD_STAGE" INSTALL_MOD_STRIP=1 modules_install
+          else
+            echo "WARNING: fmradio failed (non-critical, continuing)"
+          fi
 
-      - name: Upload kernel image
+          # Also install in-tree modules (stripped) for completeness
+          make "${COMMON_ARGS[@]}" INSTALL_MOD_PATH="$MOD_STAGE" INSTALL_MOD_STRIP=1 modules_install
+
+      - name: Collect & strictly verify Image.gz and every .ko (vermagic + __versions CRC)
+        run: |
+          set -euo pipefail
+          KERNEL_OUT="$GITHUB_WORKSPACE/kernel/xiaomi/out"
+          MOD_STAGE="$GITHUB_WORKSPACE/mod_stage"
+          OUTKO="$GITHUB_WORKSPACE/outko"
+          mkdir -p "$OUTKO"
+
+          find "$MOD_STAGE" -name '*.ko' -exec cp -v {} "$OUTKO/" \;
+          ls -lh "$OUTKO/"
+
+          python3 - "$KERNEL_OUT/arch/arm64/boot/Image.gz" "$KERNEL_OUT/Module.symvers" "$OUTKO" <<'PYEOF'
+          import sys, os, glob, struct, zlib
+
+          img_gz, symvers_path, outko_dir = sys.argv[1:4]
+          EXPECTED_REL = "4.14.357-openela-perf-10073-gaa8ed47d4ad9"
+          EXPECTED_VM = f"{EXPECTED_REL} SMP preempt mod_unload modversions aarch64"
+
+          # 1. Verify Image.gz raw vermagic and banner (no '+' and no embedded NUL)
+          raw = zlib.decompress(open(img_gz, "rb").read(), 16 + zlib.MAX_WBITS)
+          vm_bytes = EXPECTED_VM.encode() + b"\x00"
+          assert vm_bytes in raw, f"Expected exact vermagic {vm_bytes!r} not found in Image!"
+          assert (EXPECTED_REL + "+").encode() not in raw, "Found forbidden '+' suffix in Image!"
+          assert (EXPECTED_REL + "\x00 SMP").encode() not in raw, "Found forbidden NUL-truncated vermagic in Image!"
+          idx = raw.find(b"Linux version ")
+          end = raw.find(b"\x00", idx)
+          banner = raw[idx:end].decode(errors="replace").strip()
+          print("IMAGE BANNER:", banner)
+          assert banner.startswith(f"Linux version {EXPECTED_REL} "), f"Unexpected banner: {banner}"
+
+          # 2. Parse kernel Module.symvers
+          sym_crc = {}
+          with open(symvers_path) as f:
+              for line in f:
+                  parts = line.strip().split("\t")
+                  if len(parts) >= 2:
+                      sym_crc[parts[1]] = int(parts[0], 16)
+          assert "module_layout" in sym_crc, "module_layout missing from kernel Module.symvers!"
+          k_layout_crc = sym_crc["module_layout"]
+          print(f"KERNEL module_layout CRC: {k_layout_crc:#010x} (total {len(sym_crc)} exported symbols)")
+
+          # 3. Verify all required .ko modules
+          REQUIRED = [
+              "wmt_drv.ko",
+              "connfem.ko",
+              "wmt_chrdev_wifi.ko",
+              "wlan_drv_gen4m.ko",
+              "bt_drv_connac1x.ko",
+              "gps_drv.ko",
+          ]
+          present = {os.path.basename(p): p for p in glob.glob(os.path.join(outko_dir, "*.ko"))}
+          for req in REQUIRED:
+              assert req in present, f"Missing required module: {req}"
+
+          for name, path in sorted(present.items()):
+              d = open(path, "rb").read()
+              e_shoff = struct.unpack_from("<Q", d, 40)[0]
+              e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", d, 58)
+              shstr_off = struct.unpack_from("<Q", d, e_shoff + e_shstrndx * e_shentsize + 24)[0]
+              secs = {}
+              for i in range(e_shnum):
+                  off = e_shoff + i * e_shentsize
+                  sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size = struct.unpack_from("<IIQQQQ", d, off)
+                  end = d.find(b"\x00", shstr_off + sh_name)
+                  sname = d[shstr_off + sh_name:end].decode(errors="replace")
+                  secs[sname] = (sh_offset, sh_size)
+
+              mi_off, mi_sz = secs.get(".modinfo", (0, 0))
+              ver_off, ver_sz = secs.get("__versions", (0, 0))
+              modinfo = d[mi_off:mi_off + mi_sz].split(b"\x00")
+              vms = [x.decode(errors="replace") for x in modinfo if x.startswith(b"vermagic=")]
+              assert vms == [f"vermagic={EXPECTED_VM}"], f"{name}: bad vermagic {vms!r}"
+              assert ver_sz > 0 and ver_sz % 64 == 0, f"{name}: bad __versions size {ver_sz}"
+
+              # Parse __versions entries (uint64 crc, char name[56])
+              mod_syms = {}
+              for o in range(0, ver_sz, 64):
+                  crc = struct.unpack_from("<Q", d, ver_off + o)[0]
+                  sname = d[ver_off + o + 8:ver_off + o + 64].split(b"\x00", 1)[0].decode(errors="replace")
+                  mod_syms[sname] = crc
+
+              assert "module_layout" in mod_syms, f"{name}: module_layout missing in __versions!"
+              assert mod_syms["module_layout"] == k_layout_crc, (
+                  f"{name}: module_layout CRC mismatch! mod={mod_syms['module_layout']:#010x} kernel={k_layout_crc:#010x}"
+              )
+              print(f"OK  {name:28s} size={len(d):9d}  __versions={len(mod_syms):4d} syms  module_layout={mod_syms['module_layout']:#010x}")
+
+          print("\nALL KERNEL AND MODULE VERIFICATION CHECKS PASSED!")
+          PYEOF
+
+      - name: Upload kernel image, config and symvers
         uses: actions/upload-artifact@v4
         with:
-          name: camellia-Image
-          path: kernel/out/arch/arm64/boot/Image.gz
+          name: camellia-kernel-bundle
+          path: |
+            kernel/xiaomi/out/arch/arm64/boot/Image.gz
+            kernel/xiaomi/out/.config
+            kernel/xiaomi/out/Module.symvers
           if-no-files-found: error
 
-      - name: Upload modules
+      - name: Upload verified stripped modules
         uses: actions/upload-artifact@v4
         with:
-          name: camellia-modules
+          name: camellia-modules-verified
           path: outko/*.ko
           if-no-files-found: error
-
-      - name: Upload symvers
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: camellia-symvers
-          path: kernel/out/Module.symvers
-          if-no-files-found: warn
