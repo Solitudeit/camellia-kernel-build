@@ -42,6 +42,168 @@ jobs:
           git clone --depth 1 https://github.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-6443078.git clang-prebuilt
           ./clang-prebuilt/bin/clang --version
 
+      - name: Apply kernel bugfixes (close_range infinite loop + cap_capable NULL guard)
+        run: |
+          set -euo pipefail
+          cd kernel/xiaomi/camellia
+          python3 - <<'PYEOF'
+          def patch_file(path, old, new):
+              src = open(path, "r", encoding="utf-8").read()
+              count = src.count(old)
+              assert count == 1, f"{path}: expected 1 match, found {count}"
+              open(path, "w", encoding="utf-8").write(src.replace(old, new, 1))
+              print(f"Patched {path} cleanly.")
+
+          # Fix 1: fs/file.c — fix infinite kernel loop in backported close_range(2)
+          # Upstream commit 77acc138e92c did not clamp max_fd in __range_close(),
+          # causing close_range(3, ~0U, 0) from systemd-executor to loop 4.29B times
+          # and wrap unsigned int fd back to 0 forever at 100% CPU.
+          old_file_c = """static struct file *pick_file(struct files_struct *files, unsigned fd)
+          {
+          \tstruct file *file = NULL;
+          \tstruct fdtable *fdt;
+
+          \tspin_lock(&files->file_lock);
+          \tfdt = files_fdtable(files);
+          \tif (fd >= fdt->max_fds)
+          \t\tgoto out_unlock;
+          \tfile = fdt->fd[fd];
+          \tif (!file)
+          \t\tgoto out_unlock;
+          \trcu_assign_pointer(fdt->fd[fd], NULL);
+          \t__put_unused_fd(files, fd);
+
+          out_unlock:
+          \tspin_unlock(&files->file_lock);
+          \treturn file;
+          }"""
+
+          new_file_c = """static struct file *pick_file(struct files_struct *files, unsigned fd)
+          {
+          \tstruct file *file = NULL;
+          \tstruct fdtable *fdt;
+
+          \tspin_lock(&files->file_lock);
+          \tfdt = files_fdtable(files);
+          \tif (fd >= fdt->max_fds) {
+          \t\tfile = ERR_PTR(-EINVAL);
+          \t\tgoto out_unlock;
+          \t}
+          \tfd = array_index_nospec(fd, fdt->max_fds);
+          \tfile = fdt->fd[fd];
+          \tif (!file)
+          \t\tgoto out_unlock;
+          \trcu_assign_pointer(fdt->fd[fd], NULL);
+          \t__clear_close_on_exec(fd, fdt);
+          \t__put_unused_fd(files, fd);
+
+          out_unlock:
+          \tspin_unlock(&files->file_lock);
+          \treturn file;
+          }"""
+
+          old_range_close = """static inline void __range_close(struct files_struct *cur_fds, unsigned int fd,
+          \t\t\t\t unsigned int max_fd)
+          {
+          \twhile (fd <= max_fd) {
+          \t\tstruct file *file;
+
+          \t\tfile = pick_file(cur_fds, fd++);
+          \t\tif (!file)
+          \t\t\tcontinue;
+
+          \t\tfilp_close(file, cur_fds);
+          \t\tcond_resched();
+          \t}
+          }"""
+
+          new_range_close = """static inline void __range_close(struct files_struct *cur_fds, unsigned int fd,
+          \t\t\t\t unsigned int max_fd)
+          {
+          \tunsigned int cur_max;
+
+          \trcu_read_lock();
+          \tcur_max = files_fdtable(cur_fds)->max_fds;
+          \trcu_read_unlock();
+
+          \tif (cur_max == 0 || fd >= cur_max)
+          \t\treturn;
+          \tif (max_fd >= cur_max)
+          \t\tmax_fd = cur_max - 1;
+
+          \twhile (fd <= max_fd) {
+          \t\tstruct file *file;
+
+          \t\tfile = pick_file(cur_fds, fd++);
+          \t\tif (IS_ERR(file))
+          \t\t\tbreak;
+          \t\tif (!file)
+          \t\t\tcontinue;
+
+          \t\tfilp_close(file, cur_fds);
+          \t\tcond_resched();
+          \t}
+          }"""
+
+          patch_file("fs/file.c", old_file_c, new_file_c)
+          patch_file("fs/file.c", old_range_close, new_range_close)
+
+          # Fix 2a: fs/namespace.c — guard may_mount() against NULL nsproxy/mnt_ns/user_ns
+          old_may_mount = """static inline bool may_mount(void)
+          {
+          \treturn ns_capable(current->nsproxy->mnt_ns->user_ns, CAP_SYS_ADMIN);
+          }"""
+
+          new_may_mount = """static inline bool may_mount(void)
+          {
+          \tstruct nsproxy *nsp = current->nsproxy;
+
+          \tif (unlikely(!nsp || !nsp->mnt_ns || !nsp->mnt_ns->user_ns)) {
+          \t\tWARN_ON_ONCE(1);
+          \t\treturn false;
+          \t}
+          \treturn ns_capable(nsp->mnt_ns->user_ns, CAP_SYS_ADMIN);
+          }"""
+
+          patch_file("fs/namespace.c", old_may_mount, new_may_mount)
+
+          # Fix 2b: security/commoncap.c — guard __cap_capable() against NULL targ_ns (0x000000d0 panic)
+          old_cap_capable = """int __cap_capable(const struct cred *cred, struct user_namespace *targ_ns,
+          \t\tint cap, int audit)
+          {
+          \tstruct user_namespace *ns = targ_ns;
+
+          \t/* See if cred has the capability in the target user namespace
+          \t * by examining the target user namespace and all of the target
+          \t * user namespace's parents.
+          \t */
+          \tfor (;;) {"""
+
+          new_cap_capable = """int __cap_capable(const struct cred *cred, struct user_namespace *targ_ns,
+          \t\tint cap, int audit)
+          {
+          \tstruct user_namespace *ns = targ_ns;
+
+          \tif (unlikely(!ns || !cred || !cred->user_ns)) {
+          \t\tWARN_ON_ONCE(1);
+          \t\treturn -EPERM;
+          \t}
+
+          \t/* See if cred has the capability in the target user namespace
+          \t * by examining the target user namespace and all of the target
+          \t * user namespace's parents.
+          \t */
+          \tfor (;;) {
+          \t\tif (unlikely(!ns)) {
+          \t\t\tWARN_ON_ONCE(1);
+          \t\t\treturn -EPERM;
+          \t\t}"""
+
+          patch_file("security/commoncap.c", old_cap_capable, new_cap_capable)
+          PYEOF
+          git diff --stat
+          git diff fs/file.c fs/namespace.c security/commoncap.c
+
       - name: Patch defconfig and Makefile
         run: |
           set -euo pipefail
@@ -66,21 +228,41 @@ jobs:
           sed -i '/^# CONFIG_BRIDGE_NETFILTER is not set/d' "$DC"
 
           cat >> "$DC" <<'CFGEOF'
-          # ==== Droidspaces / LXC container support ====
+          # ==== Droidspaces / LXC / systemd full container support ====
           CONFIG_SYSVIPC=y
           CONFIG_POSIX_MQUEUE=y
           CONFIG_IPC_NS=y
           CONFIG_USER_NS=y
           CONFIG_DEVTMPFS=y
+          CONFIG_FHANDLE=y
+          CONFIG_AUTOFS4_FS=y
+          CONFIG_FANOTIFY=y
+          CONFIG_BINFMT_MISC=y
+          CONFIG_TASK_DELAY_ACCT=y
+          CONFIG_CHECKPOINT_RESTORE=y
           CONFIG_CGROUP_PIDS=y
           CONFIG_CFS_BANDWIDTH=y
           CONFIG_CGROUP_DEVICE=y
+          CONFIG_CGROUP_NET_PRIO=y
           CONFIG_NET_CLS_CGROUP=y
           CONFIG_MACVLAN=y
           CONFIG_BRIDGE_NETFILTER=y
           CONFIG_NF_TABLES=y
+          CONFIG_NF_TABLES_INET=y
+          CONFIG_NF_TABLES_IPV4=y
+          CONFIG_NF_TABLES_IPV6=y
+          CONFIG_NFT_CT=y
+          CONFIG_NFT_NAT=y
+          CONFIG_NFT_MASQ=y
+          CONFIG_NFT_MASQ_IPV4=y
+          CONFIG_NFT_MASQ_IPV6=y
+          CONFIG_NFT_COMPAT=y
           CONFIG_NF_NAT_IPV6=y
+          CONFIG_NF_NAT_MASQUERADE_IPV6=y
+          CONFIG_IP6_NF_NAT=y
+          CONFIG_IP6_NF_TARGET_MASQUERADE=y
           CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+          CONFIG_NETFILTER_XT_MATCH_CGROUP=y
           CONFIG_TMPFS_XATTR=y
           CONFIG_TMPFS_POSIX_ACL=y
           CFGEOF
@@ -88,7 +270,7 @@ jobs:
           git config user.email "ci@local"
           git config user.name "ci"
           git add -A
-          git commit -m "droidspaces: enable LXC container support and built-in br_netfilter"
+          git commit -m "droidspaces: fix close_range loop & cap_capable null guard, full systemd/container config"
           git status --porcelain
 
       - name: Configure kernel & verify exact kernelrelease (fail-fast)
@@ -119,10 +301,12 @@ jobs:
           fi
 
           echo "===== Key config verification ====="
-          grep -E '^CONFIG_(LOCALVERSION|LOCALVERSION_AUTO|SYSVIPC|IPC_NS|USER_NS|DEVTMPFS|POSIX_MQUEUE|CGROUP_PIDS|CFS_BANDWIDTH|CGROUP_DEVICE|NET_CLS_CGROUP|CGROUP_NET_CLASSID|MACVLAN|BRIDGE|BRIDGE_NETFILTER|NF_TABLES|NF_NAT_IPV6|NETFILTER_XT_MATCH_ADDRTYPE|TMPFS_XATTR|TMPFS_POSIX_ACL|LTO_CLANG|MODVERSIONS)=' "$KERNEL_OUT/.config"
+          grep -E '^CONFIG_(LOCALVERSION|LOCALVERSION_AUTO|SYSVIPC|IPC_NS|USER_NS|DEVTMPFS|POSIX_MQUEUE|FHANDLE|AUTOFS4_FS|FANOTIFY|BINFMT_MISC|TASK_DELAY_ACCT|CHECKPOINT_RESTORE|CGROUP_PIDS|CFS_BANDWIDTH|CGROUP_DEVICE|CGROUP_NET_PRIO|NET_CLS_CGROUP|CGROUP_NET_CLASSID|MACVLAN|BRIDGE|BRIDGE_NETFILTER|NF_TABLES|NFT_|NF_NAT_IPV6|NF_NAT_MASQUERADE_IPV6|IP6_NF_NAT|IP6_NF_TARGET_MASQUERADE|NETFILTER_XT_MATCH_ADDRTYPE|NETFILTER_XT_MATCH_CGROUP|TMPFS_XATTR|TMPFS_POSIX_ACL|LTO_CLANG|MODVERSIONS)=' "$KERNEL_OUT/.config"
 
-          # Ensure bridge netfilter is built-in
-          grep -q '^CONFIG_BRIDGE_NETFILTER=y$' "$KERNEL_OUT/.config"
+          # Fail-fast assertions for critical newly added options
+          for opt in CONFIG_BRIDGE_NETFILTER CONFIG_FHANDLE CONFIG_AUTOFS4_FS CONFIG_CGROUP_NET_PRIO CONFIG_IP6_NF_NAT CONFIG_IP6_NF_TARGET_MASQUERADE; do
+            grep -q "^${opt}=y$" "$KERNEL_OUT/.config" || { echo "FATAL: ${opt} is not =y!"; exit 1; }
+          done
 
       - name: Build kernel Image.gz and in-tree modules (with Module.symvers)
         run: |
