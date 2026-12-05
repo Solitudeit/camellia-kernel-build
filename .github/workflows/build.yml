@@ -42,7 +42,7 @@ jobs:
           git clone --depth 1 https://github.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-6443078.git clang-prebuilt
           ./clang-prebuilt/bin/clang --version
 
-      - name: Apply kernel bugfixes (close_range infinite loop + cap_capable NULL guard)
+      - name: Apply kernel bugfixes (close_range + cgroup PSI UAF/double-free + netns optr sysctl leak)
         run: |
           set -euo pipefail
           cd kernel/xiaomi/camellia
@@ -167,7 +167,7 @@ jobs:
 
           patch_file("fs/namespace.c", old_may_mount, new_may_mount)
 
-          # Fix 2b: security/commoncap.c — guard __cap_capable() against NULL targ_ns (0x000000d0 panic)
+          # Fix 2b: security/commoncap.c — guard __cap_capable() against NULL targ_ns
           old_cap_capable = """int __cap_capable(const struct cred *cred, struct user_namespace *targ_ns,
           \t\tint cap, int audit)
           {
@@ -200,9 +200,240 @@ jobs:
           \t\t}"""
 
           patch_file("security/commoncap.c", old_cap_capable, new_cap_capable)
+
+          # Fix 3: kernel/cgroup/cgroup.c — fix fatal kmalloc-128 type confusion / UAF / double-free
+          # cgroup_file_open() stores struct cgroup_file_ctx *ctx in of->priv, which already
+          # has ctx->psi.trigger. The MTK 4.14 PSI backport mistakenly passed &of->priv directly
+          # to psi_trigger_replace()/psi_trigger_poll(), overwriting ctx with struct psi_trigger *
+          # and causing cgroup_file_release() to call put_cgroup_ns() + kfree() on the just-freed
+          # psi_trigger (corrupting kmalloc-128 SLUB freelist whenever systemd uses memory.pressure).
+          old_cgroup_psi = """static ssize_t cgroup_pressure_write(struct kernfs_open_file *of, char *buf,
+          \t\t\t\t\t  size_t nbytes, enum psi_res res)
+          {
+          \tstruct psi_trigger *new;
+          \tstruct cgroup *cgrp;
+
+          \tcgrp = cgroup_kn_lock_live(of->kn, false);
+          \tif (!cgrp)
+          \t\treturn -ENODEV;
+
+          \tcgroup_get(cgrp);
+          \tcgroup_kn_unlock(of->kn);
+
+          \tnew = psi_trigger_create(&cgrp->psi, buf, nbytes, res);
+          \tif (IS_ERR(new)) {
+          \t\tcgroup_put(cgrp);
+          \t\treturn PTR_ERR(new);
+          \t}
+
+          \tpsi_trigger_replace(&of->priv, new);
+
+          \tcgroup_put(cgrp);
+
+          \treturn nbytes;
+          }
+
+          static ssize_t cgroup_io_pressure_write(struct kernfs_open_file *of,
+          \t\t\t\t\t  char *buf, size_t nbytes,
+          \t\t\t\t\t  loff_t off)
+          {
+          \treturn cgroup_pressure_write(of, buf, nbytes, PSI_IO);
+          }
+
+          static ssize_t cgroup_memory_pressure_write(struct kernfs_open_file *of,
+          \t\t\t\t\t  char *buf, size_t nbytes,
+          \t\t\t\t\t  loff_t off)
+          {
+          \treturn cgroup_pressure_write(of, buf, nbytes, PSI_MEM);
+          }
+
+          static ssize_t cgroup_cpu_pressure_write(struct kernfs_open_file *of,
+          \t\t\t\t\t  char *buf, size_t nbytes,
+          \t\t\t\t\t  loff_t off)
+          {
+          \treturn cgroup_pressure_write(of, buf, nbytes, PSI_CPU);
+          }
+
+          static unsigned int cgroup_pressure_poll(struct kernfs_open_file *of,
+          \t\t\t\t\t poll_table *pt)
+          {
+          \treturn psi_trigger_poll(&of->priv, of->file, pt);
+          }
+
+          static void cgroup_pressure_release(struct kernfs_open_file *of)
+          {
+          \tpsi_trigger_replace(&of->priv, NULL);
+          }"""
+
+          new_cgroup_psi = """static ssize_t cgroup_pressure_write(struct kernfs_open_file *of, char *buf,
+          \t\t\t\t\t  size_t nbytes, enum psi_res res)
+          {
+          \tstruct cgroup_file_ctx *ctx = of->priv;
+          \tstruct psi_trigger *new;
+          \tstruct cgroup *cgrp;
+
+          \tcgrp = cgroup_kn_lock_live(of->kn, false);
+          \tif (!cgrp)
+          \t\treturn -ENODEV;
+
+          \tcgroup_get(cgrp);
+          \tcgroup_kn_unlock(of->kn);
+
+          \tnew = psi_trigger_create(&cgrp->psi, buf, nbytes, res);
+          \tif (IS_ERR(new)) {
+          \t\tcgroup_put(cgrp);
+          \t\treturn PTR_ERR(new);
+          \t}
+
+          \tpsi_trigger_replace(&ctx->psi.trigger, new);
+
+          \tcgroup_put(cgrp);
+
+          \treturn nbytes;
+          }
+
+          static ssize_t cgroup_io_pressure_write(struct kernfs_open_file *of,
+          \t\t\t\t\t  char *buf, size_t nbytes,
+          \t\t\t\t\t  loff_t off)
+          {
+          \treturn cgroup_pressure_write(of, buf, nbytes, PSI_IO);
+          }
+
+          static ssize_t cgroup_memory_pressure_write(struct kernfs_open_file *of,
+          \t\t\t\t\t  char *buf, size_t nbytes,
+          \t\t\t\t\t  loff_t off)
+          {
+          \treturn cgroup_pressure_write(of, buf, nbytes, PSI_MEM);
+          }
+
+          static ssize_t cgroup_cpu_pressure_write(struct kernfs_open_file *of,
+          \t\t\t\t\t  char *buf, size_t nbytes,
+          \t\t\t\t\t  loff_t off)
+          {
+          \treturn cgroup_pressure_write(of, buf, nbytes, PSI_CPU);
+          }
+
+          static unsigned int cgroup_pressure_poll(struct kernfs_open_file *of,
+          \t\t\t\t\t poll_table *pt)
+          {
+          \tstruct cgroup_file_ctx *ctx = of->priv;
+
+          \treturn psi_trigger_poll(&ctx->psi.trigger, of->file, pt);
+          }
+
+          static void cgroup_pressure_release(struct kernfs_open_file *of)
+          {
+          \tstruct cgroup_file_ctx *ctx = of->priv;
+
+          \tpsi_trigger_replace(&ctx->psi.trigger, NULL);
+          }"""
+
+          patch_file("kernel/cgroup/cgroup.c", old_cgroup_psi, new_cgroup_psi)
+
+          # Fix 4: kernel/sched/psi.c — close RCU kref_get race between psi_trigger_poll and replace
+          old_psi_poll = """\tt = rcu_dereference(*(void __rcu __force **)trigger_ptr);
+          \tif (!t) {
+          \t\trcu_read_unlock();
+          \t\treturn DEFAULT_POLLMASK | POLLERR | POLLPRI;
+          \t}
+          \tkref_get(&t->refcount);"""
+
+          new_psi_poll = """\tt = rcu_dereference(*(void __rcu __force **)trigger_ptr);
+          \tif (!t || !kref_get_unless_zero(&t->refcount)) {
+          \t\trcu_read_unlock();
+          \t\treturn DEFAULT_POLLMASK | POLLERR | POLLPRI;
+          \t}"""
+
+          patch_file("kernel/sched/psi.c", old_psi_poll, new_psi_poll)
+
+          # Fix 5: net/ipv6/sysctl_net_ipv6.c — register global MTK optr sysctl once on &init_net
+          # Previously ipv6_sysctl_net_init() registered net_table per-netns into a local stack
+          # variable vzw_hdr and never unregistered it in ipv6_sysctl_net_exit(), triggering
+          # WARN_ON(!RB_EMPTY_ROOT(&set->dir.root)) at fs/proc/proc_sysctl.c:1720 on every netns exit.
+          old_ipv6_vzw_decl = """\tstruct ctl_table *ipv6_icmp_table;
+          \tstruct ctl_table_header *vzw_hdr;
+          \tint err;"""
+
+          new_ipv6_vzw_decl = """\tstruct ctl_table *ipv6_icmp_table;
+          \tint err;"""
+
+          old_ipv6_vzw_init = """\tvzw_hdr = register_net_sysctl(net, "net", net_table);
+          \tif (!vzw_hdr)
+          \t\tpr_info("[mtk_net] register net sysctl optr is fail.\\n");
+
+          \terr = 0;"""
+
+          new_ipv6_vzw_init = """\terr = 0;"""
+
+          old_ipv6_vzw_reg = """static struct ctl_table_header *ip6_header;
+
+          int ipv6_sysctl_register(void)
+          {
+          \tint err = -ENOMEM;
+
+          \tip6_header = register_net_sysctl(&init_net, "net/ipv6", ipv6_rotable);
+          \tif (!ip6_header)
+          \t\tgoto out;
+
+          \terr = register_pernet_subsys(&ipv6_sysctl_net_ops);
+          \tif (err)
+          \t\tgoto err_pernet;
+          out:
+          \treturn err;
+
+          err_pernet:
+          \tunregister_net_sysctl_table(ip6_header);
+          \tgoto out;
+          }
+
+          void ipv6_sysctl_unregister(void)
+          {
+          \tunregister_net_sysctl_table(ip6_header);
+          \tunregister_pernet_subsys(&ipv6_sysctl_net_ops);
+          }"""
+
+          new_ipv6_vzw_reg = """static struct ctl_table_header *ip6_header;
+          static struct ctl_table_header *vzw_header;
+
+          int ipv6_sysctl_register(void)
+          {
+          \tint err = -ENOMEM;
+
+          \tip6_header = register_net_sysctl(&init_net, "net/ipv6", ipv6_rotable);
+          \tif (!ip6_header)
+          \t\tgoto out;
+
+          \tvzw_header = register_net_sysctl(&init_net, "net", net_table);
+          \tif (!vzw_header)
+          \t\tpr_info("[mtk_net] register net sysctl optr is fail.\\n");
+
+          \terr = register_pernet_subsys(&ipv6_sysctl_net_ops);
+          \tif (err)
+          \t\tgoto err_pernet;
+          out:
+          \treturn err;
+
+          err_pernet:
+          \tif (vzw_header)
+          \t\tunregister_net_sysctl_table(vzw_header);
+          \tunregister_net_sysctl_table(ip6_header);
+          \tgoto out;
+          }
+
+          void ipv6_sysctl_unregister(void)
+          {
+          \tif (vzw_header)
+          \t\tunregister_net_sysctl_table(vzw_header);
+          \tunregister_net_sysctl_table(ip6_header);
+          \tunregister_pernet_subsys(&ipv6_sysctl_net_ops);
+          }"""
+
+          patch_file("net/ipv6/sysctl_net_ipv6.c", old_ipv6_vzw_decl, new_ipv6_vzw_decl)
+          patch_file("net/ipv6/sysctl_net_ipv6.c", old_ipv6_vzw_init, new_ipv6_vzw_init)
+          patch_file("net/ipv6/sysctl_net_ipv6.c", old_ipv6_vzw_reg, new_ipv6_vzw_reg)
           PYEOF
           git diff --stat
-          git diff fs/file.c fs/namespace.c security/commoncap.c
+          git diff fs/file.c fs/namespace.c security/commoncap.c kernel/cgroup/cgroup.c kernel/sched/psi.c net/ipv6/sysctl_net_ipv6.c
 
       - name: Patch defconfig and Makefile
         run: |
